@@ -46,7 +46,17 @@ ALLOWED_CHANNELS = {
     int(x) for x in os.getenv("ALLOWED_CHANNELS", "").replace(" ", "").split(",") if x.strip().isdigit()
 }
 OWNER_ID = int(os.getenv("OWNER_ID", "0").strip() or "0")
-CONTEXT_FILE = BASE_DIR / "data" / "context.json"
+def _pick_data_dir() -> Path:
+    env = os.getenv("BOT_DATA_DIR", "").strip()
+    if env:
+        return Path(env)
+    if os.name != "nt" and Path("/data").is_dir():
+        return Path("/data")
+    return BASE_DIR / "data"
+
+
+DATA_DIR = _pick_data_dir()
+CONTEXT_FILE = DATA_DIR / "context.json"
 
 
 def _load_context() -> None:

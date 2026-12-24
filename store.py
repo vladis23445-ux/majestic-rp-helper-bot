@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path
 
@@ -6,8 +7,31 @@ from search import Index, Rule
 
 BASE_DIR = Path(__file__).resolve().parent
 CORPUS_DIR = BASE_DIR / "corpus"
-STORE_PATH = BASE_DIR / "data" / "rules.jsonl"
+BUNDLED_RULES = BASE_DIR / "data" / "rules.jsonl"
 MAX_RULES = 20000
+
+
+def _pick_rules_path() -> Path:
+    env = os.getenv("BOT_DATA_DIR", "").strip()
+    data_dir: Path | None = None
+    if env:
+        data_dir = Path(env)
+    elif os.name != "nt" and Path("/data").is_dir():
+        data_dir = Path("/data")
+    if data_dir is not None:
+        target = data_dir / "rules.jsonl"
+        if not target.exists():
+            try:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                if BUNDLED_RULES.exists():
+                    target.write_bytes(BUNDLED_RULES.read_bytes())
+            except OSError:
+                return BUNDLED_RULES
+        return target
+    return BUNDLED_RULES
+
+
+STORE_PATH = _pick_rules_path()
 
 
 def _new_id(title: str, taken: set[str]) -> str:
