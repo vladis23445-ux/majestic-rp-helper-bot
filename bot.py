@@ -595,7 +595,8 @@ async def server_status(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(text, ephemeral=True)
 
 
-bot.tree.add_command(server_group)
+if WEB_DIR.exists():
+    bot.tree.add_command(server_group)
 
 
 @bot.event
