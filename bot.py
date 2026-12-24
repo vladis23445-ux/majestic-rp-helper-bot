@@ -434,6 +434,202 @@ async def rules_list(interaction: discord.Interaction) -> None:
     await interaction.followup.send("\n".join(lines) + tail, ephemeral=True)
 
 
+# ===== Заявки на ассистента =====
+ASSISTANT_ROLE_NAME = "Ассистент"
+APPLY_CHANNEL_NAME = "заявка"
+APPLY_LOG_CHANNEL_NAME = "заявки-лог"
+
+SERVERS: list[tuple[str, str]] = [
+    ("Orlando", "Orl"),
+    ("Boston", "Bos"),
+    ("New York", "NY"),
+    ("Detroit", "Det"),
+    ("Chicago", "Chi"),
+    ("San Francisco", "SF"),
+    ("Atlanta", "Atl"),
+    ("San Diego", "SD"),
+    ("Los Angeles", "LA"),
+    ("Miami", "Mia"),
+    ("Las Vegas", "LV"),
+    ("Washington", "Was"),
+    ("Dallas", "Dal"),
+    ("Houston", "Hou"),
+    ("Seattle", "Sea"),
+    ("Phoenix", "Pho"),
+    ("Denver", "Den"),
+    ("Portland", "Por"),
+    ("Memphis", "Mem"),
+]
+SERVER_TAGS = dict(SERVERS)
+
+
+def _format_application_nick(server: str, nick: str, static: str) -> str:
+    tag = SERVER_TAGS.get(server, server[:3].capitalize())
+    nick_clean = " ".join(word[:1].upper() + word[1:].lower() for word in nick.split())
+    digits = "".join(ch for ch in static if ch.isdigit())
+    return f"{tag} | {nick_clean} | {digits}"[:32]
+
+
+async def _ensure_role(guild: discord.Guild, name: str, reason: str) -> discord.Role:
+    role = discord.utils.get(guild.roles, name=name)
+    if role is None:
+        role = await guild.create_role(name=name, reason=reason)
+    return role
+
+
+class ApplicationModal(discord.ui.Modal, title="Заявка на ассистента"):
+    nick = discord.ui.TextInput(
+        label="Ник и фамилия (IC)",
+        placeholder="Например: Jonir Everhart",
+        min_length=2,
+        max_length=40,
+    )
+    static = discord.ui.TextInput(
+        label="Статик",
+        placeholder="Например: 166084",
+        min_length=3,
+        max_length=10,
+    )
+    why = discord.ui.TextInput(
+        label="Почему хотите стать ассистентом?",
+        style=discord.TextStyle.paragraph,
+        min_length=5,
+        max_length=500,
+    )
+    experience = discord.ui.TextInput(
+        label="Опыт (фракции, должности)",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=500,
+    )
+
+    def __init__(self, server: str) -> None:
+        super().__init__(timeout=600)
+        self.server = server
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message("Заявку можно подать только на сервере.", ephemeral=True)
+            return
+        nick_value = str(self.nick).strip()
+        static_digits = "".join(ch for ch in str(self.static) if ch.isdigit())
+        if len(static_digits) < 3:
+            await interaction.response.send_message(
+                "Статик должен состоять из цифр (например, 166084). Нажмите «Подать заявку» ещё раз.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        formatted = _format_application_nick(self.server, nick_value, static_digits)
+        try:
+            server_role = await _ensure_role(guild, self.server, "Заявка на ассистента")
+            assistant_role = await _ensure_role(guild, ASSISTANT_ROLE_NAME, "Заявка на ассистента")
+            await member.add_roles(server_role, assistant_role, reason="Заявка на ассистента")
+            await member.edit(nick=formatted, reason="Формат никнейма ассистента")
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await interaction.followup.send(
+                f"Не удалось оформить заявку: {exc}. Сообщите администрации.", ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(title="Новая заявка на ассистента", color=0xB91C1C)
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="Участник", value=f"{member.mention} (`{member.id}`)", inline=False)
+        embed.add_field(name="Сервер", value=f"{self.server} (тег `{SERVER_TAGS.get(self.server, '')}`)", inline=True)
+        embed.add_field(name="Ник на сервере", value=formatted, inline=True)
+        embed.add_field(name="Почему хочет стать ассистентом", value=str(self.why)[:1000] or "—", inline=False)
+        embed.add_field(name="Опыт (фракции, должности)", value=str(self.experience)[:1000] or "—", inline=False)
+        embed.timestamp = discord.utils.utcnow()
+        log_channel = discord.utils.get(guild.text_channels, name=APPLY_LOG_CHANNEL_NAME)
+        if log_channel is not None:
+            try:
+                await log_channel.send(embed=embed)
+            except discord.HTTPException:
+                pass
+
+        await interaction.followup.send(
+            "✅ Заявка принята!\n"
+            f"• Сервер: **{self.server}**\n"
+            f"• Ник на сервере: **{formatted}**\n"
+            f"• Выданы роли: {server_role.mention} и {assistant_role.mention}",
+            ephemeral=True,
+        )
+
+
+class ServerSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [
+            discord.SelectOption(label=name, value=name, description=f"Тег в нике: {tag}")
+            for name, tag in SERVERS
+        ]
+        super().__init__(
+            placeholder="Выберите сервер Majestic RP…",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="assistant_apply_server",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(ApplicationModal(self.values[0]))
+
+
+class ServerSelectView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=300)
+        self.add_item(ServerSelect())
+
+
+class ApplicationView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Подать заявку",
+        emoji="📝",
+        style=discord.ButtonStyle.primary,
+        custom_id="assistant_apply_start",
+    )
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_message(
+            "**Шаг 1 из 2.** Выберите сервер Majestic RP, на котором вы играете:",
+            view=ServerSelectView(),
+            ephemeral=True,
+        )
+
+
+async def _setup_hook() -> None:
+    bot.add_view(ApplicationView())
+
+
+bot.setup_hook = _setup_hook
+
+
+@app_commands.describe(channel="Канал, в который отправить кнопку заявки (по умолчанию — текущий)")
+@bot.tree.command(name="apply_panel", description="Опубликовать форму «Подать заявку» (админы)")
+async def apply_panel(interaction: discord.Interaction, channel: discord.TextChannel | None = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("Нужны права управлять сервером.", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    embed = discord.Embed(
+        title="📝 Заявка на ассистента",
+        description=(
+            "Нажмите кнопку ниже и заполните короткую форму:\n"
+            "• выбор сервера Majestic RP (Orlando, Boston, …);\n"
+            "• ник и статик;\n"
+            "• ответы на вопросы.\n\n"
+            "После отправки бот сам выдаст роль вашего сервера и доступ, "
+            "а ник на сервере станет вида `Orl | Jonir Everhart | 166084`."
+        ),
+        color=0xB91C1C,
+    )
+    await target.send(embed=embed, view=ApplicationView())
+    await interaction.response.send_message(f"Кнопка заявки опубликована в {target.mention}.", ephemeral=True)
+
+
 WEB_DIR = Path(os.getenv("WEB_DIR", str(BASE_DIR.parent / "majestic-rp-web"))).resolve()
 WEB_PORT = int(os.getenv("WEB_PORT", "3000"))
 WEB_LOG = BASE_DIR / "web-server.log"
