@@ -595,6 +595,9 @@ async def server_status(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(text, ephemeral=True)
 
 
+for _extra_cmd in (rules_add, rules_import, rules_delete, rules_stats):
+    bot.tree.add_command(_extra_cmd)
+
 if WEB_DIR.exists():
     bot.tree.add_command(server_group)
 
