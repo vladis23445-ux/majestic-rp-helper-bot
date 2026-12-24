@@ -40,6 +40,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 bot.rules = store.load_rules()
 bot.index = store.build_index(bot.rules)
 bot.threads: set[int] = set()
+bot.thread_authors: dict[int, int] = {}
 bot.answer_context: dict[int, list[str]] = {}
 bot.channel_context: dict[int, list[str]] = {}
 ALLOWED_CHANNELS = {
@@ -93,6 +94,37 @@ def _save_context() -> None:
 
 
 _load_context()
+
+THREAD_AUTHORS_FILE = DATA_DIR / "thread_authors.json"
+
+
+def _load_thread_authors() -> None:
+    try:
+        if THREAD_AUTHORS_FILE.exists():
+            data = json.loads(THREAD_AUTHORS_FILE.read_text(encoding="utf-8"))
+            bot.thread_authors = {
+                int(k): int(v) for k, v in data.items() if str(k).isdigit() and str(v).isdigit()
+            }
+    except Exception:
+        bot.thread_authors = {}
+
+
+def _save_thread_authors() -> None:
+    try:
+        THREAD_AUTHORS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if len(bot.thread_authors) > 1000:
+            for k in list(bot.thread_authors.keys())[:-1000]:
+                bot.thread_authors.pop(k, None)
+        tmp = THREAD_AUTHORS_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({str(k): v for k, v in bot.thread_authors.items()}), encoding="utf-8"
+        )
+        tmp.replace(THREAD_AUTHORS_FILE)
+    except Exception:
+        pass
+
+
+_load_thread_authors()
 
 
 def _rebuild() -> None:
@@ -176,14 +208,16 @@ def _thread_name(question: str) -> str:
 
 async def _send_answer(target: discord.abc.Messageable, question: str, mention: str, context: list | None = None) -> None:
     embed, ids = await asyncio.to_thread(_answer_embed, question, 3, context)
+    view = ClearThreadView() if isinstance(target, discord.Thread) else None
     if embed is None:
         sent = await target.send(
             f"{mention}, в базе не нашлось подходящей статьи. "
             "Попробуйте назвать статью или термин иначе — например, «оскорбление представителя власти», "
-            "«порядок задержания», «кража»."
+            "«порядок задержания», «кража».",
+            view=view,
         )
     else:
-        sent = await target.send(content=f"{mention}, вот что нашлось:", embed=embed)
+        sent = await target.send(content=f"{mention}, вот что нашлось:", embed=embed, view=view)
     if sent is not None and ids:
         bot.answer_context[sent.id] = ids
         bot.channel_context[target.id] = ids
@@ -251,24 +285,49 @@ async def on_message(message: discord.Message) -> None:
         await message.add_reaction("⏳")
     except discord.HTTPException:
         pass
-    target: discord.abc.Messageable = message.channel
-    existing_thread = getattr(message, "thread", None)
-    if existing_thread is not None:
-        target = existing_thread
-    else:
-        try:
-            target = await message.create_thread(name=_thread_name(question), auto_archive_duration=1440)
-        except (discord.Forbidden, discord.HTTPException):
-            # Ветка могла уже существовать (например, её успела создать другая копия бота) —
-            # ищем её, чтобы не дублировать ответ в основном канале.
+
+    thread_target: discord.Thread | None = None
+    hide_question = False
+    # Приватная ветка: её видит только автор вопроса (и модераторы), чат остаётся чистым
+    try:
+        private_thread = await message.channel.create_thread(
+            name=_thread_name(question),
+            type=discord.ChannelType.private_thread,
+            auto_archive_duration=1440,
+        )
+        await private_thread.add_user(message.author)
+        thread_target = private_thread
+        hide_question = True
+    except (discord.Forbidden, discord.HTTPException, TypeError):
+        thread_target = None
+
+    if thread_target is None:
+        existing_thread = getattr(message, "thread", None)
+        if existing_thread is not None:
+            thread_target = existing_thread
+        else:
             try:
-                fresh = await message.channel.fetch_message(message.id)
-                target = getattr(fresh, "thread", None) or message.channel
+                thread_target = await message.create_thread(name=_thread_name(question), auto_archive_duration=1440)
             except (discord.Forbidden, discord.HTTPException):
-                target = message.channel
+                # Ветка могла уже существовать (например, её успела создать другая копия бота) —
+                # ищем её, чтобы не дублировать ответ в основном канале.
+                try:
+                    fresh = await message.channel.fetch_message(message.id)
+                    thread_target = getattr(fresh, "thread", None)
+                except (discord.Forbidden, discord.HTTPException):
+                    thread_target = None
+
+    target: discord.abc.Messageable = thread_target or message.channel
     if isinstance(target, discord.Thread):
         bot.threads.add(target.id)
+        bot.thread_authors[target.id] = message.author.id
+        _save_thread_authors()
     await _send_answer(target, question, message.author.mention)
+    if hide_question:
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.HTTPException):
+            pass
     try:
         await message.remove_reaction("⏳", bot.user)
     except discord.HTTPException:
@@ -611,8 +670,48 @@ class ApplicationView(discord.ui.View):
         )
 
 
+class ClearThreadView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Очистить",
+        emoji="🧹",
+        style=discord.ButtonStyle.secondary,
+        custom_id="assistant_clear_thread",
+    )
+    async def clear(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        thread = interaction.channel
+        if not isinstance(thread, discord.Thread):
+            await interaction.response.send_message("Кнопка работает только в ветке с ответом.", ephemeral=True)
+            return
+        author_id = bot.thread_authors.get(thread.id)
+        allowed = (
+            author_id == interaction.user.id
+            or thread.owner_id == interaction.user.id
+            or _is_admin(interaction)
+        )
+        if not allowed:
+            await interaction.response.send_message("Очистить ветку может только её автор.", ephemeral=True)
+            return
+        await interaction.response.send_message("🧹 Очищаю ветку…", ephemeral=True)
+        bot.threads.discard(thread.id)
+        bot.thread_authors.pop(thread.id, None)
+        bot.channel_context.pop(thread.id, None)
+        _save_thread_authors()
+        _save_context()
+        try:
+            await thread.delete()
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            try:
+                await interaction.followup.send(f"Не удалось удалить ветку: {exc}", ephemeral=True)
+            except discord.HTTPException:
+                pass
+
+
 async def _setup_hook() -> None:
     bot.add_view(ApplicationView())
+    bot.add_view(ClearThreadView())
 
 
 bot.setup_hook = _setup_hook
