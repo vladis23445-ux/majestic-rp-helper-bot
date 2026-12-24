@@ -67,16 +67,23 @@ _CODEX_PATTERNS = {
     "ak": (re.compile(r"(?<![а-яёa-z])ак(?![а-яёa-z])"), "административн"),
     "dk": (re.compile(r"(?<![а-яёa-z])дк(?![а-яёa-z])"), "дорожн"),
     "pk": (re.compile(r"(?<![а-яёa-z])пк(?![а-яёa-z])"), "процессуальн"),
+    # Правила с форума (без кодексов): номера статей пересекаются с УК/АК/ДК/ПК,
+    # поэтому по словам «гос», «похищение», «ограбление» уточняем раздел правил.
+    "gos": (re.compile(r"(?<![а-яёa-z])гос(?![а-яёa-z])"), "государственн"),
+    "rob": (
+        re.compile(r"похищ|похитит|заложник|выкуп|ограбл|грабеж|грабител"),
+        "",
+    ),
 }
 _ARTICLE_NUM_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+){0,3})")
-_CODEX_ORDER = ("uk", "ak", "dk", "pk")
+_CODEX_ORDER = ("uk", "ak", "dk", "pk", "gos", "rob")
 
 
 def detect_codexes(query: str) -> list[str]:
     q = query.lower().replace("ё", "е")
     found = []
     for code, (short_re, stem) in _CODEX_PATTERNS.items():
-        if short_re.search(q) or stem in q:
+        if short_re.search(q) or (stem and stem in q):
             found.append(code)
     return found
 
@@ -120,8 +127,16 @@ class Index:
 
     def lookup_exact(self, query: str) -> list[Rule]:
         q = query.lower().replace("ё", "е")
-        m = _ARTICLE_NUM_RE.search(q)
+        # «1 звезда» — это не статья 1, а звёзды розыска (гос. правила п. 1.21)
+        literal = re.sub(r"(?<![\d.])\d+\s*-?\s*зв[её]зд", " ", q)
+        m = re.search(r"(?:п\.?|пункт|раздел|р\.|статья|ст\.?)\s*(\d+(?:\.\d+){1,3})", literal)
         if not m:
+            m = _ARTICLE_NUM_RE.search(literal)
+        if not m:
+            if re.search(r"зв[её]зд", q):
+                rule = self._by_id.get("gos-1.21")
+                if rule is not None:
+                    return [rule]
             return []
         num = m.group(1).rstrip(".")
         if not num:
