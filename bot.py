@@ -146,7 +146,7 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
         return None, []
     ids = [rule.id for rule, _ in hits]
     embed = discord.Embed(
-        title="Ответ по законодательной базе Majestic RP · Orlando",
+        title="Ответ по правилам Majestic RP · Orlando",
         description=f"**Вопрос:** {question[:500]}"[:1024],
         color=0xB91C1C,
     )
@@ -166,7 +166,9 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
     if context:
         embed.set_footer(text="Ответ по статье из контекста · переспросить можно ответом на сообщение")
     else:
-        embed.set_footer(text=f"Поиск по {len(bot.rules)} статьям УК, АК, ДК и ПК · сервер Orlando")
+        embed.set_footer(
+            text=f"Поиск по {len(bot.rules)} правилам: УК, АК, ДК, ПК, гос. организации, ограбления и похищения · сервер Orlando"
+        )
     return embed, ids
 
 
@@ -335,7 +337,7 @@ async def on_message(message: discord.Message) -> None:
 
 
 @app_commands.describe(question="Например: что делать если меня оскорбили при исполнении")
-@bot.tree.command(name="ask", description="Найти ответ в законодательной базе Majestic RP (Orlando)")
+@bot.tree.command(name="ask", description="Найти ответ в правилах Majestic RP (Orlando)")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def ask(interaction: discord.Interaction, question: str) -> None:
