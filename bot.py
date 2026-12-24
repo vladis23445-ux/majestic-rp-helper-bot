@@ -252,11 +252,20 @@ async def on_message(message: discord.Message) -> None:
     except discord.HTTPException:
         pass
     target: discord.abc.Messageable = message.channel
-    try:
-        target = await message.create_thread(name=_thread_name(question), auto_archive_duration=1440)
-        bot.threads.add(target.id)
-    except (discord.Forbidden, discord.HTTPException):
-        target = message.channel
+    existing_thread = getattr(message, "thread", None)
+    if existing_thread is not None:
+        target = existing_thread
+    else:
+        try:
+            target = await message.create_thread(name=_thread_name(question), auto_archive_duration=1440)
+        except (discord.Forbidden, discord.HTTPException):
+            # Ветка могла уже существовать (например, её успела создать другая копия бота) —
+            # ищем её, чтобы не дублировать ответ в основном канале.
+            try:
+                fresh = await message.channel.fetch_message(message.id)
+                target = getattr(fresh, "thread", None) or message.channel
+            except (discord.Forbidden, discord.HTTPException):
+                target = message.channel
     if isinstance(target, discord.Thread):
         bot.threads.add(target.id)
     await _send_answer(target, question, message.author.mention)
