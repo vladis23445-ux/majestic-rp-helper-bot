@@ -527,12 +527,22 @@ class ApplicationModal(discord.ui.Modal, title="Заявка на ассисте
             server_role = await _ensure_role(guild, self.server, "Заявка на ассистента")
             assistant_role = await _ensure_role(guild, ASSISTANT_ROLE_NAME, "Заявка на ассистента")
             await member.add_roles(server_role, assistant_role, reason="Заявка на ассистента")
-            await member.edit(nick=formatted, reason="Формат никнейма ассистента")
         except (discord.Forbidden, discord.HTTPException) as exc:
             await interaction.followup.send(
-                f"Не удалось оформить заявку: {exc}. Сообщите администрации.", ephemeral=True
+                f"Не удалось выдать роли: {exc}. Сообщите администрации.", ephemeral=True
             )
             return
+
+        nick_note = ""
+        try:
+            await member.edit(nick=formatted, reason="Формат никнейма ассистента")
+        except discord.Forbidden:
+            nick_note = (
+                "\n\n⚠️ Ник автоматически изменить не получилось: Discord не позволяет ботам менять ник "
+                f"владельцу сервера (или не хватает прав). Смените его вручную в профиле сервера: `{formatted}`"
+            )
+        except discord.HTTPException as exc:
+            nick_note = f"\n\n⚠️ Ник не изменён: {exc}. Попробуйте вручную: `{formatted}`"
 
         embed = discord.Embed(title="Новая заявка на ассистента", color=0xB91C1C)
         embed.set_thumbnail(url=member.display_avatar.url)
@@ -553,7 +563,8 @@ class ApplicationModal(discord.ui.Modal, title="Заявка на ассисте
             "✅ Заявка принята!\n"
             f"• Сервер: **{self.server}**\n"
             f"• Ник на сервере: **{formatted}**\n"
-            f"• Выданы роли: {server_role.mention} и {assistant_role.mention}",
+            f"• Выданы роли: {server_role.mention} и {assistant_role.mention}"
+            + nick_note,
             ephemeral=True,
         )
 
