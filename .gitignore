@@ -1,6 +1,8 @@
-﻿.env
+.env
 .venv/
 __pycache__/
 *.pyc
 *.log
 data/context.json
+data/thread_authors.json
+data/applications.json

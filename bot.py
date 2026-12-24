@@ -7,6 +7,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import discord
@@ -497,8 +498,10 @@ async def rules_list(interaction: discord.Interaction) -> None:
 
 # ===== Заявки на ассистента =====
 ASSISTANT_ROLE_NAME = "Ассистент"
+MODERATOR_ROLE_NAME = "Модератор"
 APPLY_CHANNEL_NAME = "заявка"
 APPLY_LOG_CHANNEL_NAME = "заявки-лог"
+APPLICATIONS_FILE = DATA_DIR / "applications.json"
 
 SERVERS: list[tuple[str, str]] = [
     ("Orlando", "Orl"),
@@ -536,6 +539,376 @@ async def _ensure_role(guild: discord.Guild, name: str, reason: str) -> discord.
     if role is None:
         role = await guild.create_role(name=name, reason=reason)
     return role
+
+
+def _load_applications() -> dict[str, dict]:
+    try:
+        if APPLICATIONS_FILE.exists():
+            data = json.loads(APPLICATIONS_FILE.read_text(encoding="utf-8"))
+            apps = data.get("applications") if isinstance(data, dict) else None
+            if isinstance(apps, dict):
+                return {str(k): v for k, v in apps.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_applications() -> None:
+    try:
+        APPLICATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        apps = bot.applications
+        if len(apps) > 500:
+            ordered = sorted(apps.items(), key=lambda kv: kv[1].get("created_ts", 0))
+            for key, _ in ordered[: len(apps) - 500]:
+                apps.pop(key, None)
+        tmp = APPLICATIONS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"applications": apps}, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(APPLICATIONS_FILE)
+    except Exception:
+        pass
+
+
+bot.applications = _load_applications()
+
+
+def _get_application(message_id: int | None) -> dict | None:
+    """Заявка хранится по id сообщения в канале «заявки-лог» с кнопками решения."""
+    if message_id is None:
+        return None
+    app = bot.applications.get(str(message_id))
+    return app if isinstance(app, dict) else None
+
+
+def _can_review(interaction: discord.Interaction) -> bool:
+    """Решение по заявке: владелец бота, администратор сервера или роль «Модератор»."""
+    if _is_admin(interaction):
+        return True
+    member = interaction.user
+    if not isinstance(member, discord.Member):
+        return False
+    return any(role.name.strip().lower() == MODERATOR_ROLE_NAME.lower() for role in member.roles)
+
+
+def _already_decided_text(app: dict) -> str:
+    who = f"<@{app['decided_by']}>" if app.get("decided_by") else "модератор"
+    if app.get("status") == "approved":
+        return f"Заявка уже одобрена ({who})."
+    if app.get("status") == "rejected":
+        return f"Заявка уже отклонена ({who}). Причина: {app.get('reason') or '—'}"
+    return "Заявка уже рассмотрена."
+
+
+def _fmt_dt(ts: float | None) -> str:
+    if not ts:
+        return "—"
+    return discord.utils.format_dt(datetime.fromtimestamp(ts, tz=timezone.utc), style="f")
+
+
+def _application_log_embed(app: dict) -> discord.Embed:
+    embed = discord.Embed(title="Новая заявка на ассистента", color=0xB91C1C)
+    user = bot.get_user(int(app.get("user_id", 0)))
+    if user is not None and user.display_avatar is not None:
+        embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name="Участник", value=f"<@{app['user_id']}> (`{app['user_id']}`)", inline=False)
+    embed.add_field(
+        name="Сервер",
+        value=f"{app['server']} (тег `{SERVER_TAGS.get(app['server'], '')}`)",
+        inline=True,
+    )
+    embed.add_field(name="Ник после одобрения", value=f"`{app['formatted']}`", inline=True)
+    embed.add_field(name="Почему хочет стать ассистентом", value=app.get("why") or "—", inline=False)
+    embed.add_field(name="Опыт (фракции, должности)", value=app.get("experience") or "—", inline=False)
+    embed.add_field(
+        name="Статус",
+        value="⏳ Ожидает решения модератора — нажмите «Принять» или «Отклонить».",
+        inline=False,
+    )
+    embed.timestamp = datetime.fromtimestamp(app.get("created_ts", time.time()), tz=timezone.utc)
+    return embed
+
+
+def _application_decision_embed(
+    app: dict, moderator: discord.abc.User, *, approved: bool, details: list[str]
+) -> discord.Embed:
+    embed = discord.Embed(
+        title="Заявка на ассистента — принята" if approved else "Заявка на ассистента — отклонена",
+        color=0x16A34A if approved else 0xDC2626,
+    )
+    user = bot.get_user(int(app.get("user_id", 0)))
+    if user is not None and user.display_avatar is not None:
+        embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name="Участник", value=f"<@{app['user_id']}> (`{app['user_id']}`)", inline=False)
+    embed.add_field(
+        name="Сервер",
+        value=f"{app['server']} (тег `{SERVER_TAGS.get(app['server'], '')}`)",
+        inline=True,
+    )
+    embed.add_field(name="Ник", value=f"`{app['formatted']}`", inline=True)
+    embed.add_field(name="Почему хочет стать ассистентом", value=app.get("why") or "—", inline=False)
+    embed.add_field(name="Опыт (фракции, должности)", value=app.get("experience") or "—", inline=False)
+    lines = [f"{'✅ Принята' if approved else '❌ Отклонена'} • {moderator.mention} • {_fmt_dt(app.get('decided_ts'))}"]
+    lines.extend(details)
+    embed.add_field(name="Решение модератора", value="\n".join(lines)[:1024], inline=False)
+    embed.timestamp = datetime.fromtimestamp(app.get("decided_ts", time.time()), tz=timezone.utc)
+    return embed
+
+
+def _application_dm_embed(
+    app: dict, *, approved: bool, reason: str = "", nick_note: str = "", guild_name: str = ""
+) -> discord.Embed:
+    if approved:
+        embed = discord.Embed(
+            title="✅ Заявка на ассистента одобрена",
+            description="Роль ассистента и роль вашего сервера выданы, ник изменён. Добро пожаловать в команду!",
+            color=0x16A34A,
+        )
+        embed.add_field(name="Сервер", value=app["server"], inline=True)
+        embed.add_field(name="Ваш ник на сервере", value=f"`{app['formatted']}`", inline=True)
+        embed.add_field(
+            name="Выданы роли",
+            value=f"{app['server']}, «{ASSISTANT_ROLE_NAME}»",
+            inline=False,
+        )
+        if nick_note:
+            embed.add_field(
+                name="Ник автоматически не изменён",
+                value=f"Discord не даёт боту менять ник в этом случае — попросите администрацию сменить его вручную на `{app['formatted']}`.",
+                inline=False,
+            )
+    else:
+        embed = discord.Embed(
+            title="❌ Заявка на ассистента отклонена",
+            description="Роли и ник не изменены. Если считаете отказ ошибочным — обратитесь к администрации сервера.",
+            color=0xDC2626,
+        )
+        embed.add_field(name="Сервер", value=app["server"], inline=True)
+        embed.add_field(name="Причина отказа", value=reason or "не указана", inline=False)
+    if guild_name:
+        embed.set_footer(text=guild_name)
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+async def _send_dm(user_id: int, embed: discord.Embed) -> bool:
+    try:
+        user = bot.get_user(int(user_id)) or await bot.fetch_user(int(user_id))
+    except (discord.NotFound, discord.HTTPException):
+        return False
+    if user is None:
+        return False
+    try:
+        await user.send(embed=embed)
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+
+
+def _disabled_review_view() -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Принять",
+            emoji="✅",
+            style=discord.ButtonStyle.success,
+            custom_id="assistant_apply_approve",
+            disabled=True,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Отклонить",
+            emoji="❌",
+            style=discord.ButtonStyle.danger,
+            custom_id="assistant_apply_reject",
+            disabled=True,
+        )
+    )
+    return view
+
+
+async def _update_log_message(app: dict, embed: discord.Embed) -> None:
+    channel = bot.get_channel(int(app.get("channel_id", 0)))
+    message_id = app.get("message_id")
+    if channel is None or message_id is None:
+        return
+    try:
+        message = await channel.fetch_message(int(message_id))
+        await message.edit(embed=embed, view=_disabled_review_view())
+    except (discord.Forbidden, discord.HTTPException, AttributeError):
+        pass
+
+
+async def _handle_application_approve(interaction: discord.Interaction) -> None:
+    if not _can_review(interaction):
+        await interaction.response.send_message(
+            "Решение по заявке может принять только модератор (роль «Модератор») или администратор.",
+            ephemeral=True,
+        )
+        return
+    message = interaction.message
+    app = _get_application(message.id if message is not None else None)
+    if app is None:
+        await interaction.response.send_message("Заявка не найдена в базе бота.", ephemeral=True)
+        return
+    if app.get("status") != "pending":
+        await interaction.response.send_message(_already_decided_text(app), ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = bot.get_guild(int(app.get("guild_id", 0))) or interaction.guild
+    if guild is None:
+        await interaction.followup.send("Сервер заявки недоступен.", ephemeral=True)
+        return
+    member: discord.Member | None = guild.get_member(int(app["user_id"]))
+    if member is None:
+        try:
+            member = await guild.fetch_member(int(app["user_id"]))
+        except (discord.NotFound, discord.HTTPException):
+            member = None
+    if member is None:
+        await interaction.followup.send(
+            "Участник больше не на сервере — одобрить заявку нельзя. Её можно только отклонить.",
+            ephemeral=True,
+        )
+        return
+    try:
+        server_role = await _ensure_role(guild, app["server"], "Одобрение заявки на ассистента")
+        assistant_role = await _ensure_role(guild, ASSISTANT_ROLE_NAME, "Одобрение заявки на ассистента")
+        await member.add_roles(server_role, assistant_role, reason="Заявка на ассистента одобрена")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.followup.send(f"Не удалось выдать роли участнику: {exc}", ephemeral=True)
+        return
+    nick_note = ""
+    try:
+        await member.edit(nick=app["formatted"], reason="Формат никнейма ассистента (заявка одобрена)")
+    except discord.Forbidden:
+        nick_note = (
+            "Discord не позволяет боту менять ник владельцу сервера (или не хватает прав). "
+            f"Смените вручную: {app['formatted']}"
+        )
+    except discord.HTTPException as exc:
+        nick_note = f"Ник не изменён: {exc}. Смените вручную: {app['formatted']}"
+    app["status"] = "approved"
+    app["decided_by"] = interaction.user.id
+    app["decided_ts"] = time.time()
+    app["reason"] = None
+    _save_applications()
+    dm_sent = await _send_dm(
+        int(app["user_id"]),
+        _application_dm_embed(app, approved=True, nick_note=nick_note, guild_name=guild.name),
+    )
+    details = [
+        f"Роли: {server_role.mention}, {assistant_role.mention}",
+        f"Ник: `{app['formatted']}`",
+    ]
+    if nick_note:
+        details.append(f"⚠️ {nick_note}")
+    details.append("ЛС участнику: отправлено" if dm_sent else "ЛС участнику: не доставлено (закрыты личные сообщения)")
+    await _update_log_message(app, _application_decision_embed(app, interaction.user, approved=True, details=details))
+    text = "✅ Заявка одобрена: роли выданы, ник изменён."
+    if nick_note:
+        text += f"\n⚠️ {nick_note}"
+    text += (
+        "\nУчастнику отправлено уведомление в личные сообщения."
+        if dm_sent
+        else "\n⚠️ Написать участнику в ЛС не удалось (закрыты личные сообщения) — сообщите ему решение сами."
+    )
+    await interaction.followup.send(text, ephemeral=True)
+
+
+async def _handle_application_reject(interaction: discord.Interaction) -> None:
+    if not _can_review(interaction):
+        await interaction.response.send_message(
+            "Решение по заявке может принять только модератор (роль «Модератор») или администратор.",
+            ephemeral=True,
+        )
+        return
+    message = interaction.message
+    app = _get_application(message.id if message is not None else None)
+    if app is None:
+        await interaction.response.send_message("Заявка не найдена в базе бота.", ephemeral=True)
+        return
+    if app.get("status") != "pending":
+        await interaction.response.send_message(_already_decided_text(app), ephemeral=True)
+        return
+    await interaction.response.send_modal(RejectReasonModal(message.id))
+
+
+class RejectReasonModal(discord.ui.Modal, title="Отклонить заявку"):
+    reason = discord.ui.TextInput(
+        label="Причина отказа (придёт участнику в ЛС)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Например: не указан опыт, неверный статик…",
+        min_length=2,
+        max_length=500,
+    )
+
+    def __init__(self, message_id: int) -> None:
+        super().__init__(timeout=300)
+        self.message_id = message_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not _can_review(interaction):
+            await interaction.response.send_message(
+                "Решение по заявке может принять только модератор (роль «Модератор») или администратор.",
+                ephemeral=True,
+            )
+            return
+        app = _get_application(self.message_id)
+        if app is None:
+            await interaction.response.send_message("Заявка не найдена в базе бота.", ephemeral=True)
+            return
+        if app.get("status") != "pending":
+            await interaction.response.send_message(_already_decided_text(app), ephemeral=True)
+            return
+        reason = " ".join(str(self.reason).split())
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        app["status"] = "rejected"
+        app["decided_by"] = interaction.user.id
+        app["decided_ts"] = time.time()
+        app["reason"] = reason
+        _save_applications()
+        guild = bot.get_guild(int(app.get("guild_id", 0))) or interaction.guild
+        guild_name = getattr(guild, "name", "") or ""
+        dm_sent = await _send_dm(
+            int(app["user_id"]), _application_dm_embed(app, approved=False, reason=reason, guild_name=guild_name)
+        )
+        details = [
+            f"**Причина:** {reason}",
+            "ЛС участнику: отправлено" if dm_sent else "ЛС участнику: не доставлено (закрыты личные сообщения)",
+        ]
+        await _update_log_message(app, _application_decision_embed(app, interaction.user, approved=False, details=details))
+        text = "❌ Заявка отклонена."
+        text += (
+            "\nУчастнику отправлено уведомление с причиной в личные сообщения."
+            if dm_sent
+            else "\n⚠️ Написать участнику в ЛС не удалось (закрыты личные сообщения) — сообщите ему причину сами."
+        )
+        await interaction.followup.send(text, ephemeral=True)
+
+
+class ApplicationReviewView(discord.ui.View):
+    """Кнопки решения под заявкой в канале «заявки-лог». Права проверяются в обработчиках."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Принять",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="assistant_apply_approve",
+    )
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await _handle_application_approve(interaction)
+
+    @discord.ui.button(
+        label="Отклонить",
+        emoji="❌",
+        style=discord.ButtonStyle.danger,
+        custom_id="assistant_apply_reject",
+    )
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await _handle_application_reject(interaction)
 
 
 class ApplicationModal(discord.ui.Modal, title="Заявка на ассистента"):
@@ -582,50 +955,44 @@ class ApplicationModal(discord.ui.Modal, title="Заявка на ассисте
                 ephemeral=True,
             )
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        formatted = _format_application_nick(self.server, nick_value, static_digits)
-        try:
-            server_role = await _ensure_role(guild, self.server, "Заявка на ассистента")
-            assistant_role = await _ensure_role(guild, ASSISTANT_ROLE_NAME, "Заявка на ассистента")
-            await member.add_roles(server_role, assistant_role, reason="Заявка на ассистента")
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            await interaction.followup.send(
-                f"Не удалось выдать роли: {exc}. Сообщите администрации.", ephemeral=True
+        log_channel = discord.utils.get(guild.text_channels, name=APPLY_LOG_CHANNEL_NAME)
+        if log_channel is None:
+            await interaction.response.send_message(
+                f"Не найден канал «#{APPLY_LOG_CHANNEL_NAME}» для рассмотрения заявок. Сообщите администрации.",
+                ephemeral=True,
             )
             return
-
-        nick_note = ""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        formatted = _format_application_nick(self.server, nick_value, static_digits)
+        app = {
+            "guild_id": guild.id,
+            "channel_id": log_channel.id,
+            "user_id": member.id,
+            "server": self.server,
+            "nick": nick_value,
+            "static": static_digits,
+            "formatted": formatted,
+            "why": str(self.why)[:1000],
+            "experience": str(self.experience)[:1000] or "",
+            "status": "pending",
+            "created_ts": time.time(),
+            "decided_by": None,
+            "decided_ts": None,
+            "reason": None,
+        }
         try:
-            await member.edit(nick=formatted, reason="Формат никнейма ассистента")
-        except discord.Forbidden:
-            nick_note = (
-                "\n\n⚠️ Ник автоматически изменить не получилось: Discord не позволяет ботам менять ник "
-                f"владельцу сервера (или не хватает прав). Смените его вручную в профиле сервера: `{formatted}`"
-            )
+            log_message = await log_channel.send(embed=_application_log_embed(app), view=ApplicationReviewView())
         except discord.HTTPException as exc:
-            nick_note = f"\n\n⚠️ Ник не изменён: {exc}. Попробуйте вручную: `{formatted}`"
-
-        embed = discord.Embed(title="Новая заявка на ассистента", color=0xB91C1C)
-        embed.set_thumbnail(url=member.display_avatar.url)
-        embed.add_field(name="Участник", value=f"{member.mention} (`{member.id}`)", inline=False)
-        embed.add_field(name="Сервер", value=f"{self.server} (тег `{SERVER_TAGS.get(self.server, '')}`)", inline=True)
-        embed.add_field(name="Ник на сервере", value=formatted, inline=True)
-        embed.add_field(name="Почему хочет стать ассистентом", value=str(self.why)[:1000] or "—", inline=False)
-        embed.add_field(name="Опыт (фракции, должности)", value=str(self.experience)[:1000] or "—", inline=False)
-        embed.timestamp = discord.utils.utcnow()
-        log_channel = discord.utils.get(guild.text_channels, name=APPLY_LOG_CHANNEL_NAME)
-        if log_channel is not None:
-            try:
-                await log_channel.send(embed=embed)
-            except discord.HTTPException:
-                pass
-
+            await interaction.followup.send(f"Не удалось отправить заявку модератору: {exc}", ephemeral=True)
+            return
+        app["message_id"] = log_message.id
+        bot.applications[str(log_message.id)] = app
+        _save_applications()
         await interaction.followup.send(
-            "✅ Заявка принята!\n"
+            "✅ Заявка отправлена на рассмотрение модератору.\n"
             f"• Сервер: **{self.server}**\n"
-            f"• Ник на сервере: **{formatted}**\n"
-            f"• Выданы роли: {server_role.mention} и {assistant_role.mention}"
-            + nick_note,
+            f"• Желаемый ник: **{formatted}**\n\n"
+            "Роли и ник будут изменены только после одобрения. Решение придёт вам в личные сообщения от бота.",
             ephemeral=True,
         )
 
@@ -713,6 +1080,7 @@ class ClearThreadView(discord.ui.View):
 
 async def _setup_hook() -> None:
     bot.add_view(ApplicationView())
+    bot.add_view(ApplicationReviewView())
     bot.add_view(ClearThreadView())
 
 
@@ -733,13 +1101,62 @@ async def apply_panel(interaction: discord.Interaction, channel: discord.TextCha
             "• выбор сервера Majestic RP (Orlando, Boston, …);\n"
             "• ник и статик;\n"
             "• ответы на вопросы.\n\n"
-            "После отправки бот сам выдаст роль вашего сервера и доступ, "
-            "а ник на сервере станет вида `Orl | Jonir Everhart | 166084`."
+            "После отправки заявка попадёт к модератору. Если её одобрят, бот выдаст роль вашего сервера "
+            "и роль «Ассистент», а ник на сервере станет вида `Orl | Jonir Everhart | 166084`. "
+            "Если отклонят — причина придёт вам в личные сообщения от бота."
         ),
         color=0xB91C1C,
     )
     await target.send(embed=embed, view=ApplicationView())
     await interaction.response.send_message(f"Кнопка заявки опубликована в {target.mention}.", ephemeral=True)
+
+
+async def _ensure_moderator_role(guild: discord.Guild) -> discord.Role:
+    role = await _ensure_role(guild, MODERATOR_ROLE_NAME, "Роль для рассмотрения заявок")
+    log_channel = discord.utils.get(guild.text_channels, name=APPLY_LOG_CHANNEL_NAME)
+    if log_channel is not None and role not in log_channel.overwrites:
+        try:
+            await log_channel.set_permissions(
+                role,
+                view_channel=True,
+                read_message_history=True,
+                send_messages=True,
+                embed_links=True,
+                add_reactions=True,
+                reason="Модератору нужен доступ к заявкам в логе",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    return role
+
+
+@app_commands.describe(member="Кому выдать роль «Модератор» (необязательно)")
+@bot.tree.command(name="moderator", description="Создать роль «Модератор» и выдать её участнику (админы)")
+async def moderator_cmd(interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("Нужны права управлять сервером.", ephemeral=True)
+        return
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Команда работает только на сервере.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        role = await _ensure_moderator_role(guild)
+        if member is not None:
+            await member.add_roles(role, reason="Роль модератора заявок")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.followup.send(f"Не удалось выдать роль: {exc}", ephemeral=True)
+        return
+    text = (
+        f"Роль {role.mention} готова: модераторы с ней могут принимать и отклонять заявки "
+        f"в канале «#{APPLY_LOG_CHANNEL_NAME}»."
+    )
+    if member is not None:
+        text += f"\nРоль выдана участнику {member.mention}."
+    else:
+        text += "\nЧтобы выдать её — вызовите `/moderator` и выберите участника (или назначьте роль в настройках сервера)."
+    await interaction.followup.send(text, ephemeral=True)
 
 
 WEB_DIR = Path(os.getenv("WEB_DIR", str(BASE_DIR.parent / "majestic-rp-web"))).resolve()
