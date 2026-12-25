@@ -24,15 +24,26 @@ _ENDINGS = (
     "ем", "ах", "ях", "ов", "ев", "ей", "ию", "ия", "ие", "ью", "ов", "ам",
     "ям", "ов", "у", "ю", "а", "я", "о", "е", "ы", "и", "ь",
 )
+# Частые в правилах и вопросах семьи слов: «задерживать», «задержание» и
+# «задержан» должны искаться как одно слово (иначе вопросы «как правильно
+# задерживать» / «можно ли задерживать адвоката» находили случайные пункты).
+_ROOT_PREFIXES = (
+    "задерж", "оскорбл", "похищ", "похит", "ограб", "граб", "уби",
+    "наказ", "наруш", "арест", "обыск", "допр",
+)
 
 
 def stem(token: str) -> str:
-    if len(token) <= 5:
-        return token
-    for ending in _ENDINGS:
-        if token.endswith(ending) and len(token) - len(ending) >= 3:
-            return token[: -len(ending)]
-    return token
+    base = token
+    if len(token) > 5:
+        for ending in _ENDINGS:
+            if base.endswith(ending) and len(base) - len(ending) >= 3:
+                base = base[: -len(ending)]
+                break
+    for root in _ROOT_PREFIXES:
+        if base.startswith(root):
+            return root
+    return base
 
 
 def tokenize(text: str) -> list[str]:
@@ -55,7 +66,7 @@ def _load_synonyms() -> dict[str, list[str]]:
         tokens = tokenize(key)
         if not tokens or not values:
             continue
-        out.setdefault(tokens[0], []).extend(v.lower() for v in values)
+        out.setdefault(tokens[0], []).extend(stem(v.lower()) for v in values)
     return out
 
 

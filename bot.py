@@ -15,6 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import store
+import websearch
 from search import excerpt
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -141,13 +142,37 @@ def _is_admin(interaction: discord.Interaction) -> bool:
     return perms.administrator or perms.manage_guild
 
 
+# Ниже этого качества локальный поиск считается неуверенным — добавляем результаты из интернета.
+_WEB_WEAK_SCORE = 7.5
+_WEB_INTENT_WORDS = (
+    "интернет", "гугл", "google", "погугл", "поищи", "найди", "в сети", "онлайн",
+    "новости", "что нового", "обновлен", "сайт", "вики", "wiki",
+    "majestic", "маджестик", "орландо", "orlando",
+)
+
+
+def _wants_web(question: str) -> bool:
+    low = question.lower()
+    return any(word in low for word in _WEB_INTENT_WORDS)
+
+
 def _answer_embed(question: str, limit: int = 3, context: list | None = None) -> tuple[discord.Embed | None, list[str]]:
     hits = bot.index.search(question, limit, context)
-    if not hits:
+    web_results: list = []
+    if not context:
+        weak = not hits or hits[0][1] < _WEB_WEAK_SCORE or _wants_web(question)
+        if weak:
+            try:
+                web_results = websearch.search_web(question, limit=2 if hits else 3)
+            except Exception:
+                web_results = []
+    if not hits and not web_results:
         return None, []
     ids = [rule.id for rule, _ in hits]
     embed = discord.Embed(
-        title="Ответ по правилам Majestic RP · Orlando",
+        title="Ответ по правилам Majestic RP · Orlando"
+        if hits
+        else "Majestic RP · Orlando — поиск в интернете",
         description=f"**Вопрос:** {question[:500]}"[:1024],
         color=0xB91C1C,
     )
@@ -164,8 +189,16 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
         if rule.url:
             field_value = f"{body}\n\n[Открыть статью на форуме]({rule.url})"
         embed.add_field(name=rule.title[:250], value=field_value[:MAX_FIELD_CHARS] or "—", inline=False)
+    for item in web_results:
+        name = f"🌐 {item.title or item.url}"[:250]
+        value = (f"{item.snippet[:380].rstrip()}\n\n" if item.snippet else "") + f"[Открыть сайт]({item.url})"
+        embed.add_field(name=name, value=value[:MAX_FIELD_CHARS], inline=False)
     if context:
         embed.set_footer(text="Ответ по статье из контекста · переспросить можно ответом на сообщение")
+    elif web_results and not hits:
+        embed.set_footer(text="В локальной базе точного ответа нет — искал в интернете (Majestic RP Orlando)")
+    elif web_results:
+        embed.set_footer(text=f"Поиск по {len(bot.rules)} правилам + интернет · сервер Orlando")
     else:
         embed.set_footer(
             text=f"Поиск по {len(bot.rules)} правилам: УК, АК, ДК, ПК, гос. организации, ограбления и похищения · сервер Orlando"
@@ -214,9 +247,9 @@ async def _send_answer(target: discord.abc.Messageable, question: str, mention: 
     view = ClearThreadView() if isinstance(target, discord.Thread) else None
     if embed is None:
         sent = await target.send(
-            f"{mention}, в базе не нашлось подходящей статьи. "
-            "Попробуйте назвать статью или термин иначе — например, «оскорбление представителя власти», "
-            "«порядок задержания», «кража».",
+            f"{mention}, ни в правилах, ни в интернете ничего не нашлось. "
+            "Попробуйте спросить иначе — например, «можно ли задерживать адвоката», «как правильно задерживать», "
+            "«выкуп за лидера фракции».",
             view=view,
         )
     else:
@@ -346,10 +379,34 @@ async def ask(interaction: discord.Interaction, question: str) -> None:
     embed, _ = await asyncio.to_thread(_answer_embed, question)
     if embed is None:
         await interaction.followup.send(
-            "В локальной базе ничего не нашлось. Назовите статью или термин иначе, либо добавьте правило через /rules_add.",
+            "Ни в правилах, ни в интернете ничего не нашлось. Спросите иначе, либо добавьте правило через /rules_add.",
             ephemeral=True,
         )
         return
+    await interaction.followup.send(embed=embed)
+
+
+@app_commands.describe(query="Что найти в интернете («Majestic RP Orlando» добавится сам, если не указано)")
+@bot.tree.command(name="web", description="Поиск в интернете: Google-выдача по Majestic RP Orlando и не только")
+async def web_cmd(interaction: discord.Interaction, query: str) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        results = await asyncio.to_thread(websearch.search_web, query, 5)
+    except Exception:
+        results = []
+    if not results:
+        await interaction.followup.send("В интернете ничего не нашлось (или поисковик временно недоступен).")
+        return
+    embed = discord.Embed(
+        title=f"🌐 Поиск в интернете: {query[:200]}",
+        description=f"Запрос: `{websearch.build_query(query)[:300]}`",
+        color=0xB91C1C,
+    )
+    for item in results:
+        name = (f"🌐 {item.title}" if item.title else item.url)[:250]
+        value = (f"{item.snippet[:400]}\n\n" if item.snippet else "") + f"[Открыть сайт]({item.url})"
+        embed.add_field(name=name, value=value[:MAX_FIELD_CHARS], inline=False)
+    embed.set_footer(text="Веб-поиск: DuckDuckGo / Bing · Majestic RP Orlando")
     await interaction.followup.send(embed=embed)
 
 
