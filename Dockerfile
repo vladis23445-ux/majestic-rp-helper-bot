@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py search.py websearch.py store.py synonyms.json ./
+COPY bot.py search.py websearch.py wiki.py store.py synonyms.json ./
 COPY data ./data
 
 VOLUME ["/app/data"]

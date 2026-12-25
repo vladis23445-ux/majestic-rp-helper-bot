@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from discord.ext import commands
 
 import store
 import websearch
+import wiki
 from search import excerpt
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -156,23 +158,79 @@ def _wants_web(question: str) -> bool:
     return any(word in low for word in _WEB_INTENT_WORDS)
 
 
-def _answer_embed(question: str, limit: int = 3, context: list | None = None) -> tuple[discord.Embed | None, list[str]]:
-    hits = bot.index.search(question, limit, context)
+_WIKI_PHOTO_WORDS = (
+    "фото", "фотк", "фотограф", "картинк", "скрин", "покажи", "покаж", "выглядит",
+    "карт", "map", "вики", "wiki",
+)
+
+
+def _wants_wiki_photo(question: str) -> bool:
+    low = question.lower()
+    return any(word in low for word in _WIKI_PHOTO_WORDS)
+
+
+def _attach_photo(embed: discord.Embed, photo) -> list[discord.File]:
+    """Прикрепляет фото из вики к эмбеду: качает, переводит в JPEG и кладёт картинкой."""
+    raw = None
+    try:
+        raw = wiki.get_image_bytes(photo)
+    except Exception:
+        raw = None
+    prepared = wiki.prepare_for_discord(raw) if raw else None
+    caption = f"[Открыть в Маджестик Вики]({photo.page_url})"
+    if photo.snippet:
+        caption = f"{photo.snippet[:200]}\n\n{caption}"
+    if prepared is None:
+        embed.add_field(name=f"🖼 {photo.title}"[:250], value=caption[:MAX_FIELD_CHARS], inline=False)
+        return []
+    data, ext = prepared
+    filename = f"wiki-photo.{ext}"
+    embed.set_image(url=f"attachment://{filename}")
+    embed.add_field(name=f"🖼 {photo.title}"[:250], value=caption[:MAX_FIELD_CHARS], inline=False)
+    return [discord.File(io.BytesIO(data), filename=filename)]
+
+
+def _answer_embed(
+    question: str, limit: int = 3, context: list | None = None
+) -> tuple[discord.Embed | None, list[str], list[discord.File]]:
+    photo_intent = _wants_wiki_photo(question)
+    search_question = question
+    if photo_intent and not context:
+        cleaned = wiki.clean_query(question)
+        if cleaned:
+            search_question = cleaned
+    hits = bot.index.search(search_question, limit, context)
     web_results: list = []
+    weak = False
+    low_local = False
     if not context:
-        weak = not hits or hits[0][1] < _WEB_WEAK_SCORE or _wants_web(question)
-        if weak:
-            try:
-                web_results = websearch.search_web(question, limit=2 if hits else 3)
-            except Exception:
-                web_results = []
-    if not hits and not web_results:
-        return None, []
+        low_local = not hits or hits[0][1] < _WEB_WEAK_SCORE
+        weak = low_local or _wants_web(question)
+    want_wiki = (not context) and (photo_intent or (low_local and not _wants_web(question)))
+    photos: list = []
+    if want_wiki:
+        try:
+            photos = wiki.find_photos(question, limit=1)
+        except Exception:
+            photos = []
+    if photos:
+        web_results = []  # фото с вики уже есть — ссылки из интернета не нужны
+    elif weak and not context:
+        try:
+            web_results = websearch.search_web(search_question, limit=2 if hits else 3)
+        except Exception:
+            web_results = []
+    if not hits and not web_results and not photos:
+        return None, [], []
     ids = [rule.id for rule, _ in hits]
+    if hits:
+        title = "Ответ по правилам Majestic RP · Orlando"
+    elif photos:
+        title = "Маджестик Вики · Majestic RP · Orlando"
+    else:
+        title = "Majestic RP · Orlando — поиск в интернете"
     embed = discord.Embed(
-        title="Ответ по правилам Majestic RP · Orlando"
-        if hits
-        else "Majestic RP · Orlando — поиск в интернете",
+        title=title,
         description=f"**Вопрос:** {question[:500]}"[:1024],
         color=0xB91C1C,
     )
@@ -184,7 +242,7 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
         elif score >= 6.0:
             body = rule.text[:900].rstrip() + "…"
         else:
-            body = excerpt(rule.text, question, width=480)
+            body = excerpt(rule.text, search_question, width=480)
         field_value = body
         if rule.url:
             field_value = f"{body}\n\n[Открыть статью на форуме]({rule.url})"
@@ -193,8 +251,13 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
         name = f"🌐 {item.title or item.url}"[:250]
         value = (f"{item.snippet[:380].rstrip()}\n\n" if item.snippet else "") + f"[Открыть сайт]({item.url})"
         embed.add_field(name=name, value=value[:MAX_FIELD_CHARS], inline=False)
+    files: list[discord.File] = []
+    if photos:
+        files = _attach_photo(embed, photos[0])
     if context:
         embed.set_footer(text="Ответ по статье из контекста · переспросить можно ответом на сообщение")
+    elif photos and not hits:
+        embed.set_footer(text="Маджестик Вики (wiki.majestic-rp.ru) · картинка и статья из вики")
     elif web_results and not hits:
         embed.set_footer(text="В локальной базе точного ответа нет — искал в интернете (Majestic RP Orlando)")
     elif web_results:
@@ -203,7 +266,7 @@ def _answer_embed(question: str, limit: int = 3, context: list | None = None) ->
         embed.set_footer(
             text=f"Поиск по {len(bot.rules)} правилам: УК, АК, ДК, ПК, гос. организации, ограбления и похищения · сервер Orlando"
         )
-    return embed, ids
+    return embed, ids, files
 
 
 def _rules_by_ids(ids: list[str]) -> list:
@@ -243,17 +306,20 @@ def _thread_name(question: str) -> str:
 
 
 async def _send_answer(target: discord.abc.Messageable, question: str, mention: str, context: list | None = None) -> None:
-    embed, ids = await asyncio.to_thread(_answer_embed, question, 3, context)
+    embed, ids, files = await asyncio.to_thread(_answer_embed, question, 3, context)
     view = ClearThreadView() if isinstance(target, discord.Thread) else None
     if embed is None:
         sent = await target.send(
             f"{mention}, ни в правилах, ни в интернете ничего не нашлось. "
             "Попробуйте спросить иначе — например, «можно ли задерживать адвоката», «как правильно задерживать», "
-            "«выкуп за лидера фракции».",
+            "«выкуп за лидера фракции», «карта маджестика».",
             view=view,
         )
     else:
-        sent = await target.send(content=f"{mention}, вот что нашлось:", embed=embed, view=view)
+        kwargs: dict = {"content": f"{mention}, вот что нашлось:", "embed": embed, "view": view}
+        if files:
+            kwargs["files"] = files
+        sent = await target.send(**kwargs)
     if sent is not None and ids:
         bot.answer_context[sent.id] = ids
         bot.channel_context[target.id] = ids
@@ -376,14 +442,17 @@ async def on_message(message: discord.Message) -> None:
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def ask(interaction: discord.Interaction, question: str) -> None:
     await interaction.response.defer(thinking=True)
-    embed, _ = await asyncio.to_thread(_answer_embed, question)
+    embed, _, files = await asyncio.to_thread(_answer_embed, question)
     if embed is None:
         await interaction.followup.send(
             "Ни в правилах, ни в интернете ничего не нашлось. Спросите иначе, либо добавьте правило через /rules_add.",
             ephemeral=True,
         )
         return
-    await interaction.followup.send(embed=embed)
+    if files:
+        await interaction.followup.send(embed=embed, files=files)
+    else:
+        await interaction.followup.send(embed=embed)
 
 
 @app_commands.describe(query="Что найти в интернете («Majestic RP Orlando» добавится сам, если не указано)")
@@ -408,6 +477,31 @@ async def web_cmd(interaction: discord.Interaction, query: str) -> None:
         embed.add_field(name=name, value=value[:MAX_FIELD_CHARS], inline=False)
     embed.set_footer(text="Веб-поиск: DuckDuckGo / Bing · Majestic RP Orlando")
     await interaction.followup.send(embed=embed)
+
+
+@app_commands.describe(query="Что показать из Маджестик Вики (например: карта, автосалон, рыбак)")
+@bot.tree.command(name="wiki", description="Маджестик Вики: статья и фото (карта мира, автосалон и т.д.)")
+async def wiki_cmd(interaction: discord.Interaction, query: str) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        photos = await asyncio.to_thread(wiki.find_photos, query, 3)
+    except Exception:
+        photos = []
+    if not photos:
+        await interaction.followup.send("В Маджестик Вики ничего не нашлось по этому запросу.")
+        return
+    embed = discord.Embed(title=f"📖 Маджестик Вики: {query[:200]}", color=0xB91C1C)
+    files = await asyncio.to_thread(_attach_photo, embed, photos[0])
+    for extra in photos[1:3]:
+        embed.add_field(
+            name=f"📄 {extra.title}"[:250],
+            value=f"[Открыть в Маджестик Вики]({extra.page_url})",
+            inline=False,
+        )
+    if files:
+        await interaction.followup.send(embed=embed, files=files)
+    else:
+        await interaction.followup.send(embed=embed)
 
 
 @app_commands.command(name="rules_add", description="Добавить правило в локальную базу (админы)")
