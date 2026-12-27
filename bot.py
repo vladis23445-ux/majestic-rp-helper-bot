@@ -264,7 +264,7 @@ def _answer_embed(
         embed.set_footer(text=f"Поиск по {len(bot.rules)} правилам + интернет · сервер Orlando")
     else:
         embed.set_footer(
-            text=f"Поиск по {len(bot.rules)} правилам: УК, АК, ДК, ПК, гос. организации, ограбления и похищения · сервер Orlando"
+            text=f"Поиск по {len(bot.rules)} правилам: УК, АК, ДК, ПК, закон об оружии, устав LSPD, гос. организации, ограбления и похищения · сервер Orlando"
         )
     return embed, ids, files
 
