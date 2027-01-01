@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1229,10 +1230,632 @@ class ClearThreadView(discord.ui.View):
                 pass
 
 
+# ===== Тикеты об ошибках =====
+TICKET_ROLE_NAME = "Технический"
+TICKET_CHANNEL_NAME = "тикеты"
+TICKET_PANEL_CHANNEL_NAME = "ошибки"
+TICKETS_FILE = DATA_DIR / "tickets.json"
+
+
+def _load_tickets() -> dict:
+    empty = {"next_number": 1, "tickets": {}}
+    try:
+        if TICKETS_FILE.exists():
+            data = json.loads(TICKETS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw = data.get("tickets")
+                tickets = (
+                    {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+                    if isinstance(raw, dict)
+                    else {}
+                )
+                try:
+                    next_number = max(1, int(data.get("next_number") or 1))
+                except (TypeError, ValueError):
+                    next_number = 1
+                if tickets:
+                    biggest = max(int(t.get("number") or 0) for t in tickets.values())
+                    next_number = max(next_number, biggest + 1)
+                return {"next_number": next_number, "tickets": tickets}
+    except Exception:
+        pass
+    return empty
+
+
+def _save_tickets() -> None:
+    try:
+        TICKETS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = bot.tickets
+        tickets = data.get("tickets", {})
+        if len(tickets) > 500:
+            ordered = sorted(tickets.items(), key=lambda kv: kv[1].get("created_ts", 0))
+            for key, _ in ordered[: len(tickets) - 500]:
+                tickets.pop(key, None)
+        tmp = TICKETS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(TICKETS_FILE)
+    except Exception:
+        pass
+
+
+bot.tickets = _load_tickets()
+
+
+def _ticket_by_message(message_id: int | None) -> dict | None:
+    if message_id is None:
+        return None
+    ticket = bot.tickets.get("tickets", {}).get(str(message_id))
+    return ticket if isinstance(ticket, dict) else None
+
+
+def _ticket_by_thread(thread_id: int | None) -> dict | None:
+    if thread_id is None:
+        return None
+    for ticket in bot.tickets.get("tickets", {}).values():
+        if isinstance(ticket, dict) and int(ticket.get("thread_id") or 0) == int(thread_id):
+            return ticket
+    return None
+
+
+def _find_ticket_role(guild: discord.Guild) -> discord.Role | None:
+    for role in guild.roles:
+        if role.name.strip().lower() == TICKET_ROLE_NAME.lower():
+            return role
+    return None
+
+
+def _find_ticket_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    for channel in guild.text_channels:
+        if channel.name.strip().lower() == TICKET_CHANNEL_NAME.lower():
+            return channel
+    return None
+
+
+def _has_tech_role(member: discord.abc.User | discord.Member | None) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return any(role.name.strip().lower() == TICKET_ROLE_NAME.lower() for role in member.roles)
+
+
+def _can_handle_tickets(interaction: discord.Interaction) -> bool:
+    """Принимать и закрывать тикеты может владелец/админ или участник с ролью «Технический»."""
+    return _is_admin(interaction) or _has_tech_role(interaction.user)
+
+
+def _ticket_status_line(ticket: dict) -> str:
+    status = ticket.get("status")
+    if status == "accepted":
+        who = f"<@{ticket['accepted_by']}>" if ticket.get("accepted_by") else "сотрудник"
+        return f"✅ Принят: {who} • {_fmt_dt(ticket.get('accepted_ts'))}"
+    if status == "closed":
+        who = f"<@{ticket['closed_by']}>" if ticket.get("closed_by") else "сотрудник"
+        return f"🟢 Закрыт: {who} • {_fmt_dt(ticket.get('closed_ts'))}"
+    return "⏳ Ожидает принятия — нажмите «Принять тикет» (роль «Технический»)."
+
+
+def _ticket_embed(ticket: dict) -> discord.Embed:
+    status = ticket.get("status")
+    color = 0xF59E0B if status == "pending" else (0x16A34A if status == "accepted" else 0x64748B)
+    embed = discord.Embed(
+        title=f"🎫 Тикет #{ticket.get('number', '?')} — сообщение об ошибке",
+        description=(ticket.get("details") or "—")[:4000],
+        color=color,
+    )
+    user = bot.get_user(int(ticket.get("user_id", 0)))
+    if user is not None and user.display_avatar is not None:
+        embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name="Автор", value=f"<@{ticket['user_id']}> (`{ticket['user_id']}`)", inline=False)
+    embed.add_field(name="Кратко", value=(ticket.get("summary") or "—")[:1000], inline=False)
+    embed.add_field(name="Статус", value=_ticket_status_line(ticket), inline=False)
+    embed.timestamp = datetime.fromtimestamp(ticket.get("created_ts", time.time()), tz=timezone.utc)
+    return embed
+
+
+def _ticket_accepted_dm_embed(
+    ticket: dict, tech: discord.abc.User, thread_url: str, guild_name: str = ""
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"✅ Ваш тикет #{ticket.get('number', '?')} принят",
+        description=(
+            f"Тикет принял сотрудник **{tech.display_name}**. Открыта приватная ветка — "
+            "перейдите в неё по кнопке ниже и опишите, что нужно сделать."
+        ),
+        color=0x16A34A,
+    )
+    embed.add_field(
+        name="Тикет",
+        value=f"#{ticket.get('number')} — {(ticket.get('summary') or '')[:200]}",
+        inline=False,
+    )
+    embed.add_field(name="Принял", value=f"{tech.display_name} (`{tech.name}`)", inline=False)
+    if thread_url:
+        embed.add_field(name="Ветка тикета", value=f"[Открыть ветку]({thread_url})", inline=False)
+    if guild_name:
+        embed.set_footer(text=guild_name)
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+def _ticket_closed_dm_embed(
+    ticket: dict, closer: discord.abc.User, guild_name: str = ""
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"Тикет #{ticket.get('number', '?')} закрыт",
+        description=f"Ваш тикет закрыт сотрудником **{closer.display_name}**. Ветка и тикет удалены.",
+        color=0x64748B,
+    )
+    embed.add_field(
+        name="Тикет",
+        value=f"#{ticket.get('number')} — {(ticket.get('summary') or '')[:200]}",
+        inline=False,
+    )
+    if guild_name:
+        embed.set_footer(text=guild_name)
+    embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+def _ticket_thread_name(ticket: dict) -> str:
+    summary = " ".join(str(ticket.get("summary") or "ошибка").split())
+    slug = re.sub(r"[^\w\- ]", "", summary, flags=re.UNICODE)
+    slug = "-".join(slug.split())[:50].strip("-").lower() or "ошибка"
+    return f"тикет-{ticket.get('number', '?')}-{slug}"[:90]
+
+
+def _disabled_ticket_view(label: str = "Принят") -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label=label,
+            emoji="✅",
+            style=discord.ButtonStyle.success,
+            custom_id="ticket_accept",
+            disabled=True,
+        )
+    )
+    return view
+
+
+class TicketModal(discord.ui.Modal, title="Сообщить об ошибке"):
+    summary = discord.ui.TextInput(
+        label="Кратко: что за ошибка",
+        placeholder="Например: бот не отвечает в ветке",
+        min_length=3,
+        max_length=100,
+    )
+    details = discord.ui.TextInput(
+        label="Опишите ошибку",
+        style=discord.TextStyle.paragraph,
+        placeholder="Что вы делали, что ожидали и что произошло…",
+        min_length=5,
+        max_length=1500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message("Тикет можно создать только на сервере.", ephemeral=True)
+            return
+        channel = _find_ticket_channel(guild)
+        if channel is None:
+            await interaction.response.send_message(
+                f"Не найден канал «#{TICKET_CHANNEL_NAME}» для тикетов. Попросите администратора выполнить /tickets_setup.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        summary = " ".join(str(self.summary).split())[:200]
+        details = str(self.details).strip()[:1500]
+        number = int(bot.tickets.get("next_number", 1))
+        ticket = {
+            "number": number,
+            "guild_id": guild.id,
+            "channel_id": channel.id,
+            "user_id": member.id,
+            "summary": summary,
+            "details": details,
+            "status": "pending",
+            "created_ts": time.time(),
+            "message_id": None,
+            "thread_id": None,
+            "accepted_by": None,
+            "accepted_ts": None,
+            "closed_by": None,
+            "closed_ts": None,
+        }
+        role = _find_ticket_role(guild)
+        ping = f"{role.mention} — " if role is not None else ""
+        try:
+            message = await channel.send(
+                content=f"{ping}новый тикет #{number}",
+                embed=_ticket_embed(ticket),
+                view=TicketReviewView(),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=True),
+            )
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await interaction.followup.send(f"Не удалось отправить тикет: {exc}", ephemeral=True)
+            return
+        ticket["message_id"] = message.id
+        bot.tickets.setdefault("tickets", {})[str(message.id)] = ticket
+        bot.tickets["next_number"] = number + 1
+        _save_tickets()
+        await interaction.followup.send(
+            f"✅ Тикет #{number} создан.\n"
+            "Он отправлен техническим специалистам. Когда его примут, вам придёт уведомление в личные сообщения "
+            "от бота и откроется приватная ветка.",
+            ephemeral=True,
+        )
+
+
+class TicketPanelView(discord.ui.View):
+    """Кнопка «Создать тикет» в канале «ошибки»."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Создать тикет",
+        emoji="📝",
+        style=discord.ButtonStyle.primary,
+        custom_id="ticket_create",
+    )
+    async def create(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message("Тикет можно создать только на сервере.", ephemeral=True)
+            return
+        await interaction.response.send_modal(TicketModal())
+
+
+class TicketReviewView(discord.ui.View):
+    """Кнопка «Принять тикет» под тикетом в канале «тикеты»."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Принять тикет",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="ticket_accept",
+    )
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await _handle_ticket_accept(interaction)
+
+
+class TicketThreadView(discord.ui.View):
+    """Кнопка «Решено» в приватной ветке тикета."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Решено",
+        emoji="✅",
+        style=discord.ButtonStyle.success,
+        custom_id="ticket_resolve",
+    )
+    async def resolve(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await _handle_ticket_resolve(interaction)
+
+
+async def _handle_ticket_accept(interaction: discord.Interaction) -> None:
+    if not _can_handle_tickets(interaction):
+        await interaction.response.send_message(
+            f"Принимать тикеты может только сотрудник с ролью «{TICKET_ROLE_NAME}» или администратор.",
+            ephemeral=True,
+        )
+        return
+    message = interaction.message
+    ticket = _ticket_by_message(message.id if message is not None else None)
+    if ticket is None:
+        await interaction.response.send_message("Тикет не найден в базе бота.", ephemeral=True)
+        return
+    status = ticket.get("status")
+    if status == "accepted":
+        await interaction.response.send_message(
+            f"Тикет уже принят: <@{ticket.get('accepted_by')}>.", ephemeral=True
+        )
+        return
+    if status == "closed":
+        await interaction.response.send_message("Тикет уже закрыт.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = bot.get_guild(int(ticket.get("guild_id", 0))) or interaction.guild
+    channel = bot.get_channel(int(ticket.get("channel_id", 0)))
+    if guild is None or channel is None:
+        await interaction.followup.send("Сервер или канал тикетов недоступны.", ephemeral=True)
+        return
+    author: discord.Member | None = guild.get_member(int(ticket["user_id"]))
+    if author is None:
+        try:
+            author = await guild.fetch_member(int(ticket["user_id"]))
+        except (discord.NotFound, discord.HTTPException):
+            author = None
+    tech = interaction.user
+    try:
+        thread = await channel.create_thread(
+            name=_ticket_thread_name(ticket),
+            type=discord.ChannelType.private_thread,
+            auto_archive_duration=1440,
+            invitable=False,
+            reason=f"Тикет #{ticket.get('number')} принят",
+        )
+    except (discord.Forbidden, discord.HTTPException, TypeError) as exc:
+        await interaction.followup.send(f"Не удалось создать приватную ветку: {exc}", ephemeral=True)
+        return
+    author_added = False
+    if author is not None:
+        try:
+            await thread.add_user(author)
+            author_added = True
+        except (discord.Forbidden, discord.HTTPException):
+            author_added = False
+    try:
+        await thread.add_user(tech)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    ticket["status"] = "accepted"
+    ticket["accepted_by"] = tech.id
+    ticket["accepted_ts"] = time.time()
+    ticket["thread_id"] = thread.id
+    _save_tickets()
+    try:
+        await message.edit(embed=_ticket_embed(ticket), view=_disabled_ticket_view())
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    try:
+        await thread.send(
+            content=(
+                f"<@{ticket['user_id']}> {tech.mention} — тикет #{ticket.get('number')} принят. "
+                "Напишите здесь, что нужно сделать; когда вопрос решён, нажмите «Решено»."
+            ),
+            embed=_ticket_embed(ticket),
+            view=TicketThreadView(),
+            allowed_mentions=discord.AllowedMentions(users=True),
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    thread_url = f"https://discord.com/channels/{guild.id}/{thread.id}"
+    dm_sent = False
+    if author is not None:
+        dm_sent = await _send_dm(
+            author.id,
+            _ticket_accepted_dm_embed(ticket, tech, thread_url, guild.name),
+        )
+    text = f"✅ Тикет #{ticket.get('number')} принят. Приватная ветка: {thread.mention}."
+    if not author_added:
+        text += "\n⚠️ Автора нет на сервере или его не удалось добавить в ветку — напишите ему сами."
+    text += (
+        "\nАвтору отправлено уведомление в личные сообщения."
+        if dm_sent
+        else "\n⚠️ Автору не удалось написать в ЛС (закрыты личные сообщения) — сообщите ему сами."
+    )
+    await interaction.followup.send(text, ephemeral=True)
+
+
+async def _handle_ticket_resolve(interaction: discord.Interaction) -> None:
+    channel = interaction.channel
+    if not isinstance(channel, discord.Thread):
+        await interaction.response.send_message("Кнопка работает только в ветке тикета.", ephemeral=True)
+        return
+    ticket = _ticket_by_thread(channel.id)
+    if ticket is None:
+        await interaction.response.send_message("Тикет не найден в базе бота.", ephemeral=True)
+        return
+    if ticket.get("status") != "accepted":
+        await interaction.response.send_message("Тикет уже закрыт.", ephemeral=True)
+        return
+    member = interaction.user
+    is_author = member.id == int(ticket.get("user_id", 0))
+    if not (is_author or _can_handle_tickets(interaction)):
+        await interaction.response.send_message(
+            "Закрыть тикет может его автор или сотрудник с ролью «Технический».", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    ticket["status"] = "closed"
+    ticket["closed_by"] = member.id
+    ticket["closed_ts"] = time.time()
+    _save_tickets()
+    guild = bot.get_guild(int(ticket.get("guild_id", 0))) or interaction.guild
+    guild_name = getattr(guild, "name", "") or ""
+    if not is_author:
+        await _send_dm(int(ticket["user_id"]), _ticket_closed_dm_embed(ticket, member, guild_name))
+    try:
+        await interaction.followup.send(
+            f"✅ Тикет #{ticket.get('number')} закрыт. Ветка и тикет удаляются…", ephemeral=True
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    ticket_channel = bot.get_channel(int(ticket.get("channel_id", 0)))
+    try:
+        await channel.delete(reason=f"Тикет #{ticket.get('number')} решён")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        try:
+            await interaction.followup.send(f"Не удалось удалить ветку: {exc}", ephemeral=True)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    if isinstance(ticket_channel, discord.TextChannel) and ticket.get("message_id"):
+        try:
+            ticket_message = await ticket_channel.fetch_message(int(ticket["message_id"]))
+            await ticket_message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
+async def _ensure_ticket_role(guild: discord.Guild) -> discord.Role:
+    role = _find_ticket_role(guild)
+    if role is None:
+        role = await guild.create_role(
+            name=TICKET_ROLE_NAME,
+            colour=discord.Colour.from_rgb(155, 89, 182),
+            mentionable=True,
+            reason="Роль для работы с тикетами об ошибках",
+        )
+    return role
+
+
+async def _setup_ticket_channel(guild: discord.Guild, role: discord.Role) -> discord.TextChannel:
+    channel = _find_ticket_channel(guild)
+    me = guild.me
+    if channel is None:
+        category = discord.utils.get(guild.categories, name="🆘 ПОМОЩНИК")
+        overwrites: dict = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            role: discord.PermissionOverwrite(
+                view_channel=True,
+                read_message_history=True,
+                send_messages=True,
+                embed_links=True,
+                attach_files=True,
+                add_reactions=True,
+                use_external_emojis=True,
+                create_private_threads=True,
+                send_messages_in_threads=True,
+            ),
+        }
+        if me is not None:
+            overwrites[me] = discord.PermissionOverwrite(
+                view_channel=True,
+                read_message_history=True,
+                send_messages=True,
+                embed_links=True,
+                attach_files=True,
+                add_reactions=True,
+                manage_messages=True,
+                create_private_threads=True,
+                manage_threads=True,
+                send_messages_in_threads=True,
+            )
+        channel = await guild.create_text_channel(
+            TICKET_CHANNEL_NAME,
+            category=category,
+            overwrites=overwrites,
+            topic="Тикеты об ошибках: новый тикет ждёт, пока сотрудник с ролью «Технический» нажмёт «Принять тикет».",
+            reason="Канал для тикетов об ошибках",
+        )
+    else:
+        try:
+            await channel.set_permissions(
+                guild.default_role,
+                view_channel=False,
+                reason="Тикеты видят только сотрудники с ролью «Технический»",
+            )
+            await channel.set_permissions(
+                role,
+                view_channel=True,
+                read_message_history=True,
+                send_messages=True,
+                embed_links=True,
+                attach_files=True,
+                add_reactions=True,
+                use_external_emojis=True,
+                create_private_threads=True,
+                send_messages_in_threads=True,
+                reason="Сотрудникам с ролью «Технический» нужен доступ к тикетам",
+            )
+            if me is not None:
+                await channel.set_permissions(
+                    me,
+                    view_channel=True,
+                    read_message_history=True,
+                    send_messages=True,
+                    embed_links=True,
+                    attach_files=True,
+                    add_reactions=True,
+                    manage_messages=True,
+                    create_private_threads=True,
+                    manage_threads=True,
+                    send_messages_in_threads=True,
+                    reason="Боту нужны права для веток тикетов",
+                )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    return channel
+
+
+@app_commands.describe(member="Кому выдать роль «Технический» (необязательно)")
+@bot.tree.command(name="tickets_setup", description="Создать роль «Технический» и канал «тикеты» для ошибок (админы)")
+async def tickets_setup(interaction: discord.Interaction, member: discord.Member | None = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("Нужны права управлять сервером.", ephemeral=True)
+        return
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Команда работает только на сервере.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        role = await _ensure_ticket_role(guild)
+        channel = await _setup_ticket_channel(guild, role)
+        if member is not None:
+            await member.add_roles(role, reason="Роль «Технический» для работы с тикетами")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.followup.send(f"Не удалось настроить тикеты: {exc}", ephemeral=True)
+        return
+    text = (
+        f"Тикеты готовы: роль {role.mention}, канал {channel.mention}.\n"
+        f"Опубликуйте кнопку «Создать тикет» командой `/ticket_panel` в канале «#{TICKET_PANEL_CHANNEL_NAME}» или любом другом."
+    )
+    if member is not None:
+        text += f"\nРоль выдана участнику {member.mention}."
+    await interaction.followup.send(text, ephemeral=True)
+
+
+@app_commands.describe(channel="Канал, в который отправить кнопку «Создать тикет» (по умолчанию — текущий)")
+@bot.tree.command(name="ticket_panel", description="Опубликовать кнопку «Создать тикет» для сообщений об ошибках (админы)")
+async def ticket_panel(interaction: discord.Interaction, channel: discord.TextChannel | None = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("Нужны права управлять сервером.", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message("Нужен текстовый канал для публикации.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        title="🐞 Нашли ошибку?",
+        description=(
+            "Нажмите «Создать тикет» и опишите ошибку в форме.\n\n"
+            "После отправки тикет появится у технических специалистов. Когда сотрудник с ролью «Технический» нажмёт "
+            "«Принять тикет», вам придёт уведомление в личные сообщения и откроется приватная ветка, где вы вдвоём "
+            "разберётесь с проблемой. Когда всё решено — нажмите в ветке «Решено»: тикет и ветка закроются и удалятся."
+        ),
+        color=0xB91C1C,
+    )
+    await target.send(embed=embed, view=TicketPanelView())
+    await interaction.response.send_message(f"Кнопка «Создать тикет» опубликована в {target.mention}.", ephemeral=True)
+
+
+@app_commands.describe(member="Кому выдать роль «Технический»")
+@bot.tree.command(name="ticket_role", description="Выдать роль «Технический» участнику (админы)")
+async def ticket_role(interaction: discord.Interaction, member: discord.Member) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("Нужны права управлять сервером.", ephemeral=True)
+        return
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("Команда работает только на сервере.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        role = await _ensure_ticket_role(guild)
+        await member.add_roles(role, reason="Роль «Технический» для работы с тикетами")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.followup.send(f"Не удалось выдать роль: {exc}", ephemeral=True)
+        return
+    await interaction.followup.send(
+        f"Роль {role.mention} выдана участнику {member.mention}.", ephemeral=True
+    )
+
+
 async def _setup_hook() -> None:
     bot.add_view(ApplicationView())
     bot.add_view(ApplicationReviewView())
     bot.add_view(ClearThreadView())
+    bot.add_view(TicketPanelView())
+    bot.add_view(TicketReviewView())
+    bot.add_view(TicketThreadView())
 
 
 bot.setup_hook = _setup_hook
@@ -1483,12 +2106,15 @@ async def on_ready() -> None:
     try:
         await bot.tree.sync()
         print("Глобальные команды синхронизированы (user install)")
-    except (discord.Forbidden, discord.HTTPException) as exc:
+    except Exception as exc:
         print(f"Не удалось синхронизировать глобальные команды: {exc}")
     for guild in bot.guilds:
-        bot.tree.copy_global_to(guild=guild)
-        await bot.tree.sync(guild=guild)
-        print(f"Команды синхронизированы для сервера {guild.name} ({guild.id})")
+        try:
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+            print(f"Команды синхронизированы для сервера {guild.name} ({guild.id})")
+        except Exception as exc:
+            print(f"Не удалось синхронизировать команды для {guild.name}: {exc}")
     print(f"Бот запущен как {bot.user} (id {bot.user.id}), правил в базе: {len(bot.rules)}")
 
 
