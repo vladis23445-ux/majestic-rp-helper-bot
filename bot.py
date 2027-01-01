@@ -347,6 +347,10 @@ async def on_message(message: discord.Message) -> None:
     if message.author.bot or message.guild is None:
         return
 
+    # Ветка тикета: там общение с техническим специалистом — бот на сообщения не отвечает
+    if isinstance(message.channel, discord.Thread) and _ticket_by_thread(message.channel.id) is not None:
+        return
+
     # Контекст переспроса: ответ (reply) на сообщение бота
     ref_context = await _resolve_reply_context(message)
 
@@ -1311,6 +1315,23 @@ def _find_ticket_channel(guild: discord.Guild) -> discord.TextChannel | None:
     return None
 
 
+def _ticket_thread_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    """Канал, в котором создаётся приватная ветка тикета.
+
+    Это канал с кнопкой «Создать тикет» (его видят авторы): Discord не даёт добавить в
+    приватную ветку участника, у которого нет доступа к родительскому каналу.
+    """
+    panel_id = int(bot.tickets.get("panel_channel_id") or 0)
+    if panel_id:
+        channel = guild.get_channel(panel_id)
+        if isinstance(channel, discord.TextChannel):
+            return channel
+    by_name = discord.utils.get(guild.text_channels, name=TICKET_PANEL_CHANNEL_NAME)
+    if by_name is not None:
+        return by_name
+    return _find_ticket_channel(guild)
+
+
 def _has_tech_role(member: discord.abc.User | discord.Member | None) -> bool:
     if not isinstance(member, discord.Member):
         return False
@@ -1326,7 +1347,10 @@ def _ticket_status_line(ticket: dict) -> str:
     status = ticket.get("status")
     if status == "accepted":
         who = f"<@{ticket['accepted_by']}>" if ticket.get("accepted_by") else "сотрудник"
-        return f"✅ Принят: {who} • {_fmt_dt(ticket.get('accepted_ts'))}"
+        line = f"✅ Принят: {who} • {_fmt_dt(ticket.get('accepted_ts'))}"
+        if ticket.get("thread_id"):
+            line += f" • ветка: <#{ticket['thread_id']}>"
+        return line
     if status == "closed":
         who = f"<@{ticket['closed_by']}>" if ticket.get("closed_by") else "сотрудник"
         return f"🟢 Закрыт: {who} • {_fmt_dt(ticket.get('closed_ts'))}"
@@ -1560,11 +1584,20 @@ async def _handle_ticket_accept(interaction: discord.Interaction) -> None:
     if status == "closed":
         await interaction.response.send_message("Тикет уже закрыт.", ephemeral=True)
         return
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    except discord.NotFound:
+        return
     guild = bot.get_guild(int(ticket.get("guild_id", 0))) or interaction.guild
-    channel = bot.get_channel(int(ticket.get("channel_id", 0)))
-    if guild is None or channel is None:
-        await interaction.followup.send("Сервер или канал тикетов недоступны.", ephemeral=True)
+    if guild is None:
+        await interaction.followup.send("Сервер недоступен.", ephemeral=True)
+        return
+    thread_parent = _ticket_thread_channel(guild)
+    if thread_parent is None:
+        await interaction.followup.send(
+            f"Не найден канал для ветки тикета («#{TICKET_PANEL_CHANNEL_NAME}» или «#{TICKET_CHANNEL_NAME}»).",
+            ephemeral=True,
+        )
         return
     author: discord.Member | None = guild.get_member(int(ticket["user_id"]))
     if author is None:
@@ -1574,7 +1607,7 @@ async def _handle_ticket_accept(interaction: discord.Interaction) -> None:
             author = None
     tech = interaction.user
     try:
-        thread = await channel.create_thread(
+        thread = await thread_parent.create_thread(
             name=_ticket_thread_name(ticket),
             type=discord.ChannelType.private_thread,
             auto_archive_duration=1440,
@@ -1653,7 +1686,10 @@ async def _handle_ticket_resolve(interaction: discord.Interaction) -> None:
             "Закрыть тикет может его автор или сотрудник с ролью «Технический».", ephemeral=True
         )
         return
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    except discord.NotFound:
+        return
     ticket["status"] = "closed"
     ticket["closed_by"] = member.id
     ticket["closed_ts"] = time.time()
@@ -1824,6 +1860,8 @@ async def ticket_panel(interaction: discord.Interaction, channel: discord.TextCh
         color=0xB91C1C,
     )
     await target.send(embed=embed, view=TicketPanelView())
+    bot.tickets["panel_channel_id"] = target.id
+    _save_tickets()
     await interaction.response.send_message(f"Кнопка «Создать тикет» опубликована в {target.mention}.", ephemeral=True)
 
 
